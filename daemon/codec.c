@@ -1,3 +1,7 @@
+// Authors(s) of blocked-media DTMF detection changes:
+//   - Dragos Vingarzan - dragos@neatpath.net
+//   - OpenAI Codex (GPT-6)
+
 #include "codec.h"
 
 #include <glib.h>
@@ -240,6 +244,7 @@ struct codec_ssrc_handler {
 };
 struct transcode_packet {
 	seq_packet_t p; // must be first
+	bool dtmf_only;
 	unsigned long ts;
 	str *payload;
 	struct codec_handler *handler;
@@ -330,6 +335,7 @@ static tc_code packet_decode(struct codec_ssrc_handler *, struct codec_ssrc_hand
 static int packet_encoded_rtp(encoder_t *enc, void *u1, void *u2);
 static int packet_decoded_encode(decoder_t *decoder, AVFrame *frame, void *u1, void *u2);
 static int packet_decoded_audio_player(decoder_t *decoder, AVFrame *frame, void *u1, void *u2);
+static int packet_decoded_dtmf_only(decoder_t *decoder, AVFrame *frame, void *u1, void *u2);
 
 static void codec_touched(struct codec_store *cs, rtp_payload_type *pt);
 
@@ -2181,8 +2187,14 @@ void codec_add_raw_packet(struct media_packet *mp, unsigned int clockrate) {
 
 
 
+// Check forwarding gates without modifying the audio payload.
+static bool media_packet_blocked(const struct media_packet *mp) {
+	return CALL_ISSET(mp->call, BLOCK_MEDIA) || ML_ISSET(mp->media->monologue, BLOCK_MEDIA)
+		|| mp->sink.attrs.block_media || MEDIA_ISSET(mp->media_out, BLOCK_EGRESS);
+}
+
 static bool handler_silence_block(struct codec_handler *h, struct media_packet *mp) {
-	if (CALL_ISSET(mp->call, BLOCK_MEDIA) || ML_ISSET(mp->media->monologue, BLOCK_MEDIA) || mp->sink.attrs.block_media || MEDIA_ISSET(mp->media_out, BLOCK_EGRESS))
+	if (media_packet_blocked(mp))
 		return false;
 	if (CALL_ISSET(mp->call, SILENCE_MEDIA) || ML_ISSET(mp->media->monologue, SILENCE_MEDIA) || mp->sink.attrs.silence_media) {
 		if (h->source_pt.codec_def && h->source_pt.codec_def->silence_pattern.len) {
@@ -2285,6 +2297,7 @@ static int __handler_func_sequencer(struct media_packet *mp, struct transcode_pa
 
 	struct codec_ssrc_handler *input_ch = get_ssrc(ssrc_in->h.ssrc, &h->input_handler->ssrc_hash);
 
+	mp->dtmf_only = packet->dtmf_only;
 	if (packet->bypass_seq) {
 		// bypass sequencer
 		__ssrc_lock_both(mp);
@@ -2443,6 +2456,7 @@ static int __handler_func_sequencer(struct media_packet *mp, struct transcode_pa
 
 		// we might be working with a different packet now
 		mp->rtp = &packet->rtp;
+		mp->dtmf_only = packet->dtmf_only;
 
 		func_ret = packet->packet_func(ch, input_ch, packet, mp);
 		if (func_ret == TCC_ERR)
@@ -4104,7 +4118,8 @@ static void __dtx_send_later(struct codec_timer *ct) {
 			mp_copy.rtp->seq_num = htons(ntohs(mp_copy.rtp->seq_num) + 1);
 
 			ret = decoder_dtx(ch->decoder, ts, ptime,
-					ch->handler->packet_decoded, ch, &mp_copy);
+					(mp_copy.dtmf_only || media_packet_blocked(&mp_copy))
+						? packet_decoded_dtmf_only : ch->handler->packet_decoded, ch, &mp_copy);
 			if (ret)
 				ilogs(dtx, LOG_WARN | LOG_FLAG_LIMIT,
 						"Decoder error handling DTX/lost packet");
@@ -4807,6 +4822,15 @@ static void __dtmf_detect(struct codec_ssrc_handler *ch, AVFrame *frame) {
 		av_frame_free(&dsp_frame);
 }
 
+// Detect blocked in-band digits without passing PCM or converted events to an output queue.
+static int packet_decoded_dtmf_only(decoder_t *decoder, AVFrame *frame, void *u1, void *u2) {
+	struct codec_ssrc_handler *ch = u1;
+	__dtmf_detect(ch, frame);
+	t_queue_clear_full(&ch->dtmf_events, dtmf_event_free);
+	av_frame_free(&frame);
+	return 0;
+}
+
 static int packet_decoded_encode(decoder_t *decoder, AVFrame *frame, void *u1, void *u2)
 {
 	struct codec_ssrc_handler *ch = u1;
@@ -4920,7 +4944,8 @@ static tc_code __rtp_decode_direct(struct codec_ssrc_handler *ch, struct codec_s
 					packet->ts,
 					&mp->ptime,
 					packet->p.marker,
-					ch->handler->packet_decoded,
+					(mp->dtmf_only || media_packet_blocked(mp))
+						? packet_decoded_dtmf_only : ch->handler->packet_decoded,
 					ch, mp);
 			code = ret == 0 ? TCC_OK : TCC_ERR;
 		}
@@ -5151,7 +5176,8 @@ static void codec_calc_lost(struct ssrc_entry_call *ssrc, uint16_t seq) {
 static int handler_func_transcode(struct codec_handler *h, struct media_packet *mp) {
 	if (G_UNLIKELY(!mp->rtp))
 		return handler_func_passthrough(h, mp);
-	if (!handler_silence_block(h, mp))
+	bool blocked = !handler_silence_block(h, mp);
+	if (blocked && (!h->pcm_dtmf_detect || h->source_pt.codec_def->supplemental))
 		return 0;
 
 	// use main codec handler for supp codecs
@@ -5192,6 +5218,7 @@ static int handler_func_transcode(struct codec_handler *h, struct media_packet *
 	}
 
 	struct transcode_packet *packet = g_new0(__typeof(*packet), 1);
+	packet->dtmf_only = blocked;
 	packet->packet_func = packet_decode;
 	packet->rtp = *mp->rtp;
 	packet->handler = h;

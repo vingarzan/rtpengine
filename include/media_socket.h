@@ -1,3 +1,7 @@
+// Authors(s) of blocked-media DTMF detection changes:
+//   - Dragos Vingarzan - dragos@neatpath.net
+//   - OpenAI Codex (GPT-6)
+
 #ifndef _MEDIA_SOCKET_H_
 #define _MEDIA_SOCKET_H_
 
@@ -313,6 +317,7 @@ struct media_packet {
 	struct sink_handler sink;
 	struct media_player_cache_entry *cache_entry;
 	bool recording_egress;
+	bool dtmf_only; // blocked at ingress: detect but never render, even after the gate reopens
 	bool dtx; // processed by the DTX timer; retain the output encoder clock
 
 	struct rtp_header *rtp;
